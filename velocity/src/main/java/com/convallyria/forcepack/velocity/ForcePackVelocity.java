@@ -53,6 +53,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -105,6 +107,12 @@ public class ForcePackVelocity implements ForcePackPlatform {
     private PackHandler packHandler;
     private final Set<ResourcePack> globalResourcePacks = new LinkedHashSet<>();
     private final Set<ResourcePack> resourcePacks = new LinkedHashSet<>();
+    /**
+     * Group resource packs are stored as templates and resolved against a server name on demand,
+     * so servers registered after loading (e.g. dynamically added by other plugins) are matched as well.
+     */
+    private final List<GroupPackTemplate> groupPackTemplates = new CopyOnWriteArrayList<>();
+    private final Map<String, Set<ResourcePack>> resolvedGroupPacks = new ConcurrentHashMap<>();
 
     @Subscribe
     public void onProxyInitialization(ProxyInitializeEvent event) {
@@ -182,6 +190,8 @@ public class ForcePackVelocity implements ForcePackPlatform {
         // Clear for reloads
         resourcePacks.clear();
         globalResourcePacks.clear();
+        groupPackTemplates.clear();
+        resolvedGroupPacks.clear();
 
         getWebServer().ifPresent(ForcePackWebServer::clearHostedPacks);
 
@@ -197,12 +207,12 @@ public class ForcePackVelocity implements ForcePackPlatform {
         addResourcePacks(player, "servers");
 
         if (!verifyPacks) {
-            logger.info("Loaded {} resource packs without verification.", resourcePacks.size());
+            logger.info("Loaded {} resource packs without verification.", resourcePacks.size() + groupPackTemplates.size());
             return;
         }
 
         final ConsoleCommandSource consoleSender = this.getServer().getConsoleCommandSource();
-        Component loadedMsg = Component.text("Loaded " + resourcePacks.size() + " verified resource packs.").color(NamedTextColor.GREEN);
+        Component loadedMsg = Component.text("Loaded " + (resourcePacks.size() + groupPackTemplates.size()) + " verified resource packs.").color(NamedTextColor.GREEN);
         consoleSender.sendMessage(loadedMsg);
         if (player != null) player.sendMessage(loadedMsg);
     }
@@ -335,21 +345,71 @@ public class ForcePackVelocity implements ForcePackPlatform {
         } catch (IllegalArgumentException ignored) {}
 
         if (groups) {
+            // Don't resolve against server.getAllServers() here: servers registered later on
+            // (e.g. by VelocityServerHelper) would never receive the pack. Resolve lazily instead.
             final boolean exact = rootServerConfig.getBoolean("exact-match");
-            for (String serverName : rootServerConfig.getStringList("servers")) {
-                for (RegisteredServer registeredServer : server.getAllServers()) {
-                    final String serverInfoName = registeredServer.getServerInfo().getName();
-                    final boolean matches = exact ?
-                            serverInfoName.equals(serverName) :
-                            serverInfoName.contains(serverName);
-                    if (!matches) continue;
-                    final VelocityResourcePack pack = new VelocityResourcePack(this, serverInfoName, url, hash, sizeInMB.get(), name, version);
-                    resourcePacks.add(pack);
-                    log("Added resource pack for server %s (%s)", serverInfoName, pack.getUUID().toString());
+            final GroupPackTemplate template = new GroupPackTemplate(name, rootServerConfig.getStringList("servers"), exact, url, hash, sizeInMB.get(), version);
+            groupPackTemplates.add(template);
+            log("Added resource pack for group %s", name);
+            // Log the servers that currently match, for debugging purposes
+            for (RegisteredServer registeredServer : server.getAllServers()) {
+                final String serverInfoName = registeredServer.getServerInfo().getName();
+                if (template.matches(serverInfoName)) {
+                    log("Group %s currently matches server %s", name, serverInfoName);
                 }
             }
         } else {
             resourcePacks.add(new VelocityResourcePack(this, name, url, hash, sizeInMB.get(), null, version));
+        }
+    }
+
+    private Set<ResourcePack> getGroupPacksForServer(String serverName) {
+        if (groupPackTemplates.isEmpty()) return Collections.emptySet();
+        // Internal pseudo-servers are never part of a group
+        if (serverName.equals(EMPTY_SERVER_NAME) || serverName.startsWith(GLOBAL_SERVER_NAME)) return Collections.emptySet();
+        return resolvedGroupPacks.computeIfAbsent(serverName, name -> {
+            final Set<ResourcePack> packs = new LinkedHashSet<>();
+            for (GroupPackTemplate template : groupPackTemplates) {
+                if (!template.matches(name)) continue;
+                final VelocityResourcePack pack = template.create(this, name);
+                packs.add(pack);
+                log("Resolved resource pack of group %s for server %s (%s)", template.group, name, pack.getUUID().toString());
+            }
+            return Collections.unmodifiableSet(packs);
+        });
+    }
+
+    private static final class GroupPackTemplate {
+        private final String group;
+        private final List<String> servers;
+        private final boolean exact;
+        private final String url;
+        private final String hash;
+        private final int sizeInMB;
+        private final @Nullable ResourcePackVersion version;
+
+        private GroupPackTemplate(String group, List<String> servers, boolean exact, String url, String hash, int sizeInMB, @Nullable ResourcePackVersion version) {
+            this.group = group;
+            this.servers = List.copyOf(servers);
+            this.exact = exact;
+            this.url = url;
+            this.hash = hash;
+            this.sizeInMB = sizeInMB;
+            this.version = version;
+        }
+
+        private boolean matches(String serverInfoName) {
+            for (String serverName : servers) {
+                final boolean matches = exact ?
+                        serverInfoName.equals(serverName) :
+                        serverInfoName.contains(serverName);
+                if (matches) return true;
+            }
+            return false;
+        }
+
+        private VelocityResourcePack create(ForcePackVelocity plugin, String serverInfoName) {
+            return new VelocityResourcePack(plugin, serverInfoName, url, hash, sizeInMB, group, version);
         }
     }
 
@@ -522,7 +582,13 @@ public class ForcePackVelocity implements ForcePackPlatform {
 
     @Override
     public Set<ResourcePack> getResourcePacks() {
-        return Collections.unmodifiableSet(resourcePacks);
+        // Include group packs for every currently registered server (including dynamically added ones)
+        final Set<ResourcePack> packs = new LinkedHashSet<>();
+        for (RegisteredServer registeredServer : server.getAllServers()) {
+            packs.addAll(getGroupPacksForServer(registeredServer.getServerInfo().getName()));
+        }
+        packs.addAll(resourcePacks);
+        return Collections.unmodifiableSet(packs);
     }
 
     @Override
@@ -543,7 +609,10 @@ public class ForcePackVelocity implements ForcePackPlatform {
     public Optional<Set<ResourcePack>> getPacksByServerAndVersion(final String server, final ProtocolVersion version) {
         final int protocolVersion = version.getProtocol();
         final double packFormat = PackFormatResolver.getPackFormat(protocolVersion);
-        return searchForValidPacks(resourcePacks, server, version, packFormat).or(() -> searchForValidPacks(globalResourcePacks, GLOBAL_SERVER_NAME, version, packFormat));
+        // Group packs come first to preserve the previous load order (groups are loaded before servers)
+        final Set<ResourcePack> candidates = new LinkedHashSet<>(getGroupPacksForServer(server));
+        candidates.addAll(resourcePacks);
+        return searchForValidPacks(candidates, server, version, packFormat).or(() -> searchForValidPacks(globalResourcePacks, GLOBAL_SERVER_NAME, version, packFormat));
     }
 
     private Optional<Set<ResourcePack>> searchForValidPacks(Set<ResourcePack> packs, String serverName, final ProtocolVersion protocolVersion, double packVersion) {
