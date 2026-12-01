@@ -7,6 +7,8 @@ import com.electronwill.nightconfig.toml.TomlFormat;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -21,12 +23,31 @@ public class VelocityConfig {
 
     public VelocityConfig(final ForcePackVelocity plugin) {
         final File file = new File(plugin.getDataDirectory() + File.separator + "config.toml");
+        ensureTrailingNewline(file, plugin);
         CommentedFileConfig conf = CommentedFileConfig.builder(file, TomlFormat.instance()).preserveInsertionOrder().build();
         conf.load();
         conf.close();
 
         this.config = conf;
         this.file = file;
+    }
+
+    /**
+     * NightConfig fails with "Not enough data available" when the file ends with a
+     * table header (e.g. "[servers]") without a trailing newline, so make sure one exists.
+     */
+    private static void ensureTrailingNewline(File file, ForcePackVelocity plugin) {
+        try {
+            if (!file.isFile() || file.length() == 0) return;
+            try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
+                raf.seek(raf.length() - 1);
+                if (raf.read() != '\n') {
+                    raf.write('\n');
+                }
+            }
+        } catch (IOException e) {
+            plugin.getLogger().warn("Could not ensure trailing newline in config.toml", e);
+        }
     }
 
     public VelocityConfig(CommentedConfig config, File file) {
