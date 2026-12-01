@@ -190,7 +190,10 @@ public final class PackHandler {
             final boolean forceApply = protocol != ProtocolVersion.MINECRAFT_1_20_2.getProtocol() && plugin.getConfig().getBoolean("force-constant-download", false);
             if (protocol >= ProtocolVersion.MINECRAFT_1_20_3.getProtocol()) {
                 // Get all packs the player has applied and remove any not on this server!
-                player.getAppliedResourcePacks().stream().filter(pack -> forceApply || resourcePacks.stream().noneMatch(pack2 -> pack2.getUUID().equals(pack.getId()))).forEach(toRemove -> {
+                // Only packs sent by the proxy are removed - packs sent by the backend server (e.g. server.properties) are left alone.
+                player.getAppliedResourcePacks().stream()
+                        .filter(PackHandler::isProxyPack)
+                        .filter(pack -> forceApply || resourcePacks.stream().noneMatch(pack2 -> pack2.getUUID().equals(pack.getId()))).forEach(toRemove -> {
                     plugin.log("Removing resource pack %s from %s", toRemove.getId(), player.getUsername());
                     player.removeResourcePacks(toRemove.getId());
                 });
@@ -226,10 +229,24 @@ public final class PackHandler {
                 return true;
             }).forEach(toApply -> this.runSetPackTask(player, toApply, protocol));
         }, () -> {
-            // 1.20.3+ allows us to simply clear all their applied resource packs!
+            // 1.20.3+ allows us to remove individual resource packs, so no unload pack is needed.
             if (protocol >= ProtocolVersion.MINECRAFT_1_20_3.getProtocol()) {
-                player.clearResourcePacks();
-                plugin.log("Removing all resource packs from %s", player.getUsername());
+                final VelocityConfig unloadPack = plugin.getConfig().getConfig("unload-pack");
+                if (!unloadPack.getBoolean("enable")) {
+                    plugin.log("Unload pack is disabled, not removing resource packs for server %s, user %s.", serverInfo.getName(), player.getUsername());
+                    return;
+                }
+
+                if (unloadPack.getStringList("exclude").contains(serverInfo.getName())) {
+                    plugin.log("Server %s is excluded from unloading, not removing resource packs from %s.", serverInfo.getName(), player.getUsername());
+                    return;
+                }
+
+                // Don't clear everything: that would also remove packs the backend server sent (e.g. via server.properties).
+                player.getAppliedResourcePacks().stream().filter(PackHandler::isProxyPack).forEach(toRemove -> {
+                    plugin.log("Removing resource pack %s from %s", toRemove.getId(), player.getUsername());
+                    player.removeResourcePacks(toRemove.getId());
+                });
                 return;
             }
 
@@ -261,6 +278,10 @@ public final class PackHandler {
                 }
             });
         });
+    }
+
+    private static boolean isProxyPack(ResourcePackInfo pack) {
+        return pack.getOrigin() == ResourcePackInfo.Origin.PLUGIN_ON_PROXY;
     }
 
     private void runSetPackTask(Player player, ResourcePack resourcePack, int protocol) {
